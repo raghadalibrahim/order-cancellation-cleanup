@@ -1,0 +1,554 @@
+{
+  "name": "Order Cancellation Cleanup",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "nodes": [
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000001",
+      "name": "Start Cancellation Review",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000002",
+      "name": "Cancellation Settings",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        210,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c={orderId:'',spreadsheetId:'',sheetName:'Cancelled Orders',applyCancellation:false};\nif(!/^[A-Za-z0-9_-]{1,80}$/.test(c.orderId)||!/^[A-Za-z0-9_-]{15,}$/.test(c.spreadsheetId)||typeof c.applyCancellation!=='boolean') throw Error('Enter valid order and spreadsheet IDs. Start in preview mode.');\nconst range=\"'\"+c.sheetName.replace(/'/g,\"''\")+\"'!A:I\";\nreturn [{json:{...c,url:'https://sheets.googleapis.com/v4/spreadsheets/'+c.spreadsheetId+'/values/'+encodeURIComponent(range)}}];"
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000003",
+      "name": "Read Cancellation Log",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        420,
+        0
+      ],
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleSheetsOAuth2Api",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": false
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000004",
+      "name": "Prepare Cancellation Targets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        630,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const c=$('Cancellation Settings').first().json;\nconst response=$input.first().json;\nconst rows=response.body?.values;\nif(response.error||response.statusCode!==200||!Array.isArray(rows?.[0])) throw Error('Cannot read the cancellation log. Check Google Sheets permissions.');\nconst headers=['Order ID','Order Status','Cancellation Approval Reference','Appointment Calendar','Appointment Event ID','Reminder Calendar','Reminder Event ID','Trello Board ID','Trello Card ID'];\nconst clean=v=>typeof v==='string'?v.trim().normalize('NFC'):'';\nconst actual=rows[0].map(clean);\nif(headers.some(h=>actual.filter(a=>a===h).length!==1)) throw Error('Missing or duplicate cancellation log headers.');\nconst fields=headers.map(h=>actual.indexOf(h));\nconst matches=rows.slice(1).filter(r=>Array.isArray(r)&&clean(r[fields[0]])===c.orderId);\nif(matches.length!==1) throw Error('Expected exactly one row for this order.');\nconst [orderId,status,approval,appointmentCalendar,appointmentId,reminderCalendar,reminderId,boardId,cardId]=fields.map(i=>clean(matches[0][i]));\nif(status!=='Confirmed Cancelled'||!approval) throw Error('Set the status to Confirmed Cancelled and supply an approval reference.');\nconst validTarget=(cal,id)=>Boolean(cal)&&/^[A-Za-z0-9_-]{3,1024}$/.test(id);\nif(!validTarget(appointmentCalendar,appointmentId)||!validTarget(reminderCalendar,reminderId)||!/^[a-f0-9]{24}$/i.test(boardId)||!/^[a-f0-9]{24}$/i.test(cardId)) throw Error('Check the calendar, event and Trello IDs.');\nif(appointmentCalendar===reminderCalendar&&appointmentId===reminderId) throw Error('The reminder must be a separate event.');\nconst marker='order-id: '+orderId;\nconst makeCalendar=(label,calendar,id)=>{\n const url='https://www.googleapis.com/calendar/v3/calendars/'+encodeURIComponent(calendar)+'/events/'+encodeURIComponent(id);\n return {label,provider:'calendar',id,url,writeUrl:url+'?sendUpdates=none'};\n};\nreturn [\n makeCalendar('Appointment',appointmentCalendar,appointmentId),\n makeCalendar('Reminder',reminderCalendar,reminderId),\n {label:'Fulfillment task',provider:'trello',id:cardId,boardId,url:'https://api.trello.com/1/cards/'+cardId+'?fields=id,idBoard,desc,closed',writeUrl:'https://api.trello.com/1/cards/'+cardId+'?closed=true'},\n].map(action=>({json:{...action,orderId,marker,approval,apply:c.applyCancellation},pairedItem:{item:0}}));"
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000005",
+      "name": "Process One Target",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        850,
+        0
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000006",
+      "name": "Calendar Target?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1070,
+        140
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "31ae43f1-5739-4127-8f42-000000000005",
+              "leftValue": "={{ $json.provider === 'calendar' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000007",
+      "name": "Read Calendar Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1280,
+        60
+      ],
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": false
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000008",
+      "name": "Read Trello Card",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1280,
+        260
+      ],
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "trelloApi",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": false
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000009",
+      "name": "Verify Target Ownership",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1500,
+        145
+      ],
+      "parameters": {
+        "jsCode": "const action=$('Process One Target').item.json;\nconst response=$input.first().json;\nconst body=response.body??{};\nconst result=(state,message,extra={})=>[{json:{...action,state,message,perform:false,...extra}}];\nif(response.error||response.statusCode!==200) return result('unverified','Cannot verify target. Check previous reports for deleted events.');\nconst description=action.provider==='calendar'?body.description:body.desc;\nconst markerValid=typeof description==='string'&&description.split(/\\r?\\n/).some(line=>line.trim()===action.marker);\nif(body.id!==action.id||!markerValid||(action.provider==='trello'&&body.idBoard!==action.boardId)) return result('target_mismatch','Target ID, order marker or board mismatch. No change made.');\nif(action.provider==='calendar'&&(body.recurrence?.length||body.recurringEventId||body.organizer?.self!==true||body.eventType&&body.eventType!=='default')) return result('unsupported_event','Review this recurring or unsupported event manually. Check organizer ownership.');\nif((action.provider==='calendar'&&body.status==='cancelled')||(action.provider==='trello'&&body.closed===true)) return result('already_stopped','Target already stopped.');\nif(action.provider==='calendar'&&!body.etag) return result('unverified','Missing event version for conditional deletion.');\nif(!action.apply) return result('preview','Target verified. Preview only.');\nreturn result('ready','Target verified.',{perform:true,etag:body.etag??''});"
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000010",
+      "name": "Apply Change?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1710,
+        145
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "31ae43f1-5739-4127-8f42-000000000009",
+              "leftValue": "={{ $json.perform }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000011",
+      "name": "Delete Calendar Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "31ae43f1-5739-4127-8f42-000000000010",
+              "leftValue": "={{ $json.provider === 'calendar' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000012",
+      "name": "Delete Calendar Event",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2130,
+        -100
+      ],
+      "parameters": {
+        "url": "={{ $json.writeUrl }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleCalendarOAuth2Api",
+        "method": "DELETE",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "If-Match",
+              "value": "={{ $json.etag }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": false
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000013",
+      "name": "Archive Trello Card",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        2130,
+        120
+      ],
+      "parameters": {
+        "url": "={{ $json.writeUrl }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "trelloApi",
+        "method": "PUT",
+        "options": {
+          "timeout": 12000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "retryOnFail": false
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000014",
+      "name": "Confirm Change",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2340,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const action=$('Verify Target Ownership').item.json;\nconst response=$input.first().json;\nconst body=response.body??{};\nconst trelloMarker=typeof body.desc==='string'&&body.desc.split(/\\r?\\n/).some(line=>line.trim()===action.marker);\nconst ok=!response.error&&(action.provider==='calendar'?response.statusCode===204:response.statusCode===200&&body.id===action.id&&body.idBoard===action.boardId&&body.closed===true&&trelloMarker);\nconst conflict=response.statusCode===412;\nreturn [{json:{...action,state:ok?'stopped':conflict?'changed_since_check':'write_unconfirmed',message:ok?'Change confirmed.':conflict?'Event changed after verification. Preview again before retrying.':'Change unconfirmed. Inspect the target before retrying.'}}];"
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000015",
+      "name": "Cancellation Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1090,
+        -220
+      ],
+      "parameters": {
+        "jsCode": "const items=$input.all().map(x=>x.json);\nconst orderId=items[0]?.orderId;\nconst states=items.map(i=>i.state);\nconst unique=new Set(items.map(i=>i.label));\nconst ok=items.length===3&&unique.size===3&&Boolean(orderId)&&items.every(i=>i.orderId===orderId);\nif(!ok) throw Error('Batch incomplete. Review individual results before retrying.');\nconst state=states.every(s=>['stopped','already_stopped'].includes(s))?'all_stopped':states.every(s=>['preview','already_stopped'].includes(s))?'preview':'needs_review';\nreturn [{json:{orderId,state,approvalRef:items[0].approval,actions:items.map(i=>({step:i.label,state:i.state,message:i.message,targetId:i.id}))}}];"
+      }
+    },
+    {
+      "id": "fbe12f64-cc16-4438-aa9a-000000000016",
+      "name": "Setup Guide",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -430
+      ],
+      "parameters": {
+        "width": 1130,
+        "height": 375,
+        "content": "## Order Cancellation Cleanup\n1. Create a Cancelled Orders tab using the README headers. Use Confirmed Cancelled and an approval reference.\n2. Add order-id: REQ-42 on its own line in both event descriptions and the card description, replacing REQ-42 with the actual ID.\n3. Connect Sheets, Calendar and Trello. Set orderId and spreadsheetId in Cancellation Settings.\n4. Preview with applyCancellation false. Review all three targets before enabling writes. True deletes eligible events and archives the card independently. Save the report and reset to false."
+      }
+    }
+  ],
+  "connections": {
+    "Start Cancellation Review": {
+      "main": [
+        [
+          {
+            "node": "Cancellation Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cancellation Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Cancellation Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Cancellation Log": {
+      "main": [
+        [
+          {
+            "node": "Prepare Cancellation Targets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Cancellation Targets": {
+      "main": [
+        [
+          {
+            "node": "Process One Target",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process One Target": {
+      "main": [
+        [
+          {
+            "node": "Cancellation Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Calendar Target?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calendar Target?": {
+      "main": [
+        [
+          {
+            "node": "Read Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Read Trello Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Verify Target Ownership",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Trello Card": {
+      "main": [
+        [
+          {
+            "node": "Verify Target Ownership",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Target Ownership": {
+      "main": [
+        [
+          {
+            "node": "Apply Change?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply Change?": {
+      "main": [
+        [
+          {
+            "node": "Delete Calendar Event?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Process One Target",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Calendar Event?": {
+      "main": [
+        [
+          {
+            "node": "Delete Calendar Event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Archive Trello Card",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Calendar Event": {
+      "main": [
+        [
+          {
+            "node": "Confirm Change",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Archive Trello Card": {
+      "main": [
+        [
+          {
+            "node": "Confirm Change",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirm Change": {
+      "main": [
+        [
+          {
+            "node": "Process One Target",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
